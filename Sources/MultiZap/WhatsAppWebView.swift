@@ -29,6 +29,7 @@ final class WebPool: ObservableObject {
 
     /// Quanto tempo o webview fica acordado numa checagem de polling.
     private static let pollWindow: TimeInterval = 25
+    private static let maxPhotoSize = 1_048_576
 
     private static let desktopUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
@@ -51,7 +52,7 @@ final class WebPool: ObservableObject {
 
     func reconcile() {
         let store = AccountStore.shared
-        let selected = store.selectedID
+        let selected = BackgroundNotifications.isWorker ? nil : store.selectedID
 
         var desired = Set<UUID>()
         for acc in store.accounts {
@@ -59,6 +60,7 @@ final class WebPool: ObservableObject {
             else if acc.mode == .alive { desired.insert(acc.id) }
         }
         desired.formUnion(pollingNow)
+        desired.subtract(store.sessionsBeingCleared)
 
         for id in Array(views.keys) where !desired.contains(id) {
             teardown(id)
@@ -80,6 +82,7 @@ final class WebPool: ObservableObject {
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: account.id)
+        config.preferences.inactiveSchedulingPolicy = .none
         config.mediaTypesRequiringUserActionForPlayback = []
 
         let ucc = WKUserContentController()
@@ -92,7 +95,8 @@ final class WebPool: ObservableObject {
         bridges[account.id] = bridge
         config.userContentController = ucc
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let initialFrame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        let webView = WKWebView(frame: initialFrame, configuration: config)
         webView.customUserAgent = Self.desktopUserAgent
         webView.allowsBackForwardNavigationGestures = false
 
@@ -101,13 +105,16 @@ final class WebPool: ObservableObject {
         webView.uiDelegate = navigator
         delegates[account.id] = navigator
 
-        observations[account.id] = webView.observe(\.title, options: [.new]) { [weak self] _, change in
+        observations[account.id] = webView.observe(\.title, options: [.new]) { [weak self] observedView, change in
             let title = (change.newValue ?? nil) ?? ""
             let count = Self.unreadCount(from: title)
-            Task { @MainActor in self?.setUnread(count, for: account.id) }
+            Task { @MainActor [weak observedView] in
+                guard let self, let observedView, self.views[account.id] === observedView else { return }
+                self.setUnread(count, for: account.id)
+            }
         }
 
-        webView.load(URLRequest(url: URL(string: "https://web.whatsapp.com")!))
+        webView.load(URLRequest(url: WhatsAppSite.url))
         views[account.id] = webView
     }
 
@@ -126,17 +133,21 @@ final class WebPool: ObservableObject {
         views[id] = nil
     }
 
-    /// Remoção definitiva de uma conta (apaga foto e estado).
-    func dispose(_ id: UUID) {
-        pollWork[id]?.cancel(); pollWork[id] = nil
+    func clearSession(_ id: UUID) async {
+        pollWork.removeValue(forKey: id)?.cancel()
         pollingNow.remove(id)
         teardown(id)
         unread[id] = nil
         lastPoll[id] = nil
         lastNotifiedUnread[id] = nil
-        try? FileManager.default.removeItem(at: AppPaths.photo(id))
-        mountedIDs = AccountStore.shared.accounts.map(\.id).filter { views.keys.contains($0) }
+        reconcile()
         updateDockBadge()
+        await Self.clearSessionData(for: id)
+    }
+
+    static func clearSessionData(for id: UUID) async {
+        let dataStore = WKWebsiteDataStore(forIdentifier: id)
+        await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
     }
 
     func reload(_ id: UUID?) {
@@ -144,23 +155,15 @@ final class WebPool: ObservableObject {
         webView.reload()
     }
 
-    func clearSession(_ id: UUID) {
-        guard let webView = views[id] else { return }
-        let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        webView.configuration.websiteDataStore.removeData(ofTypes: types, modifiedSince: .distantPast) {
-            webView.reload()
-        }
-    }
-
     // MARK: - Polling
 
     private func pollTick() {
         let store = AccountStore.shared
-        let selected = store.selectedID
+        let selected = BackgroundNotifications.isWorker ? nil : store.selectedID
         let interval = TimeInterval(max(1, store.pollMinutes) * 60)
         let now = Date()
-        for acc in store.accounts
-        where acc.mode == .polling && acc.id != selected && !pollingNow.contains(acc.id) {
+        for acc in store.accounts where acc.mode == .polling && acc.id != selected &&
+            !pollingNow.contains(acc.id) && !store.sessionsBeingCleared.contains(acc.id) {
             let last = lastPoll[acc.id] ?? .distantPast
             if now.timeIntervalSince(last) >= interval {
                 startPoll(acc.id)
@@ -179,8 +182,8 @@ final class WebPool: ObservableObject {
     }
 
     private func finishPoll(_ id: UUID) {
+        guard pollingNow.remove(id) != nil else { return }
         pollWork[id] = nil
-        pollingNow.remove(id)
         lastPoll[id] = Date()
 
         let count = unread[id] ?? 0
@@ -220,13 +223,18 @@ final class WebPool: ObservableObject {
         case "identity":
             if let name = dict["name"] as? String { AccountStore.shared.applyAutoName(name, to: accountID) }
             if let photoURL = dict["photoURL"] as? String { downloadPhoto(urlString: photoURL, for: accountID) }
+            if let photoData = dict["photoData"] as? String,
+               photoData.utf8.count <= (Self.maxPhotoSize + 2) / 3 * 4,
+               let data = Data(base64Encoded: photoData) {
+                savePhoto(data, for: accountID)
+            }
         default:
             break
         }
     }
 
     private func postContentNotification(accountID: UUID, sender: String, text: String) {
-        let accountName = AccountStore.shared.accounts.first { $0.id == accountID }?.name
+        let accountName = AccountStore.shared.accounts.first { $0.id == accountID }?.displayName
         let content = UNMutableNotificationContent()
         content.title = sender
         if let accountName, accountName != sender { content.subtitle = accountName }
@@ -238,10 +246,10 @@ final class WebPool: ObservableObject {
     }
 
     private func postGenericNotification(accountID: UUID, count: Int) {
-        let name = AccountStore.shared.accounts.first { $0.id == accountID }?.name ?? "WhatsApp"
+        let name = AccountStore.shared.accounts.first { $0.id == accountID }?.displayName ?? "WhatsApp"
         let content = UNMutableNotificationContent()
         content.title = name
-        content.body = count == 1 ? "1 mensagem nova" : "\(count) mensagens novas"
+        content.body = count == 1 ? "1 nouveau message" : "\(count) nouveaux messages"
         content.sound = .default
         content.userInfo = ["accountID": accountID.uuidString]
         UNUserNotificationCenter.current().add(
@@ -249,12 +257,33 @@ final class WebPool: ObservableObject {
     }
 
     private func downloadPhoto(urlString: String, for id: UUID) {
-        guard let url = URL(string: urlString), url.scheme?.hasPrefix("http") == true else { return }
-        URLSession.shared.dataTask(with: url) { data, _, _ in
-            guard let data, data.count > 500, NSImage(data: data) != nil else { return }
-            try? data.write(to: AppPaths.photo(id))
-            Task { @MainActor in AccountStore.shared.markPhoto(id) }
-        }.resume()
+        guard let url = URL(string: urlString), Self.isWhatsAppPhotoURL(url),
+              let webView = views[id] else { return }
+        Task { [weak webView] in
+            guard let (data, response) = try? await URLSession.shared.data(from: url),
+                  let response = response as? HTTPURLResponse,
+                  (200..<300).contains(response.statusCode),
+                  let finalURL = response.url, Self.isWhatsAppPhotoURL(finalURL),
+                  let webView, views[id] === webView else { return }
+            savePhoto(data, for: id)
+        }
+    }
+
+    private static func isWhatsAppPhotoURL(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", parts.port ?? 443 == 443,
+              parts.user == nil, parts.password == nil, let host = parts.host?.lowercased() else { return false }
+        return host == "whatsapp.com" || host.hasSuffix(".whatsapp.com")
+            || host == "whatsapp.net" || host.hasSuffix(".whatsapp.net")
+    }
+
+    private func savePhoto(_ data: Data, for id: UUID) {
+        let store = AccountStore.shared
+        guard data.count <= Self.maxPhotoSize, NSImage(data: data) != nil,
+              store.accounts.contains(where: { $0.id == id }),
+              !store.sessionsBeingCleared.contains(id),
+              (try? data.write(to: AppPaths.photo(id), options: .atomic)) != nil else { return }
+        store.markPhoto(id)
     }
 
     // MARK: - Não lidas / badge
@@ -265,6 +294,7 @@ final class WebPool: ObservableObject {
     }
 
     private func updateDockBadge() {
+        guard !BackgroundNotifications.isWorker else { return }
         let total = unread.values.reduce(0, +)
         NSApplication.shared.dockTile.badgeLabel = total > 0 ? "\(total)" : nil
     }
@@ -323,11 +353,14 @@ extension WebPool {
     })();
     """
 
-    static let identityJS = """
+    static let identityJS = #"""
     (function(){
       if (window.__mzIdent) return; window.__mzIdent = true;
-      var sentPhoto = false, sentName = false, ticks = 0;
-      function post(o){ try { window.webkit.messageHandlers.identity.postMessage(o); } catch(e){} }
+      var sentPhoto = false, loadingPhoto = false, sentName = false;
+      function post(o){
+        try { window.webkit.messageHandlers.identity.postMessage(o); return true; }
+        catch(e){ return false; }
+      }
       function getPhone(){
         try {
           for (var i=0;i<localStorage.length;i++){
@@ -343,25 +376,96 @@ extension WebPool {
         } catch(e){}
         return null;
       }
+      var profileSelectors = ['[data-testid="menu-bar-profile"]', '[data-testid="profile-button"]'];
+      var labels = ['Perfil','Profile','Your profile','Tú','You','Profil','Votre profil','Vous',
+                    'Mein Profil','Meu perfil','个人资料','プロフィール'];
+      for (var label of labels){
+        profileSelectors.push('[aria-label="'+label+'"]', '[title="'+label+'"]');
+      }
+      function railAvatar(im){
+        if (!im || !im.complete || !im.naturalWidth) return null;
+        var r = im.getBoundingClientRect();
+        return r.left >= 0 && r.right <= 72 && r.top >= 0 && r.bottom <= window.innerHeight
+            && r.width >= 16 && r.width <= 56 && Math.abs(r.width - r.height) <= 4 ? r : null;
+      }
       function profileImg(){
-        var labels = ['Perfil','Profile','Tú','You','Profil','Mein Profil','Meu perfil','个人资料','プロフィール'];
-        for (var i=0;i<labels.length;i++){
-          var el = document.querySelector('[aria-label="'+labels[i]+'"] img') || document.querySelector('img[aria-label="'+labels[i]+'"]');
-          if (el && el.src) return el;
+        // Prefer WhatsApp's own profile control, never a chat or a navigation icon.
+        for (var control of document.querySelectorAll(profileSelectors.join(','))){
+          var im = control.matches('img') ? control : control.querySelector('img');
+          if (railAvatar(im)) return im;
         }
-        var imgs = Array.prototype.slice.call(document.querySelectorAll('img'));
-        var cand = imgs.filter(function(im){ var r = im.getBoundingClientRect(); return r.width > 0 && r.left < 45 && r.width < 60; });
-        return cand.length ? cand[0] : null;
+
+        // The account button sits at the foot of the narrow navigation rail.
+        var avatar = null, lowest = 0;
+        for (var im of document.querySelectorAll('button img, [role="button"] img')){
+          var r = railAvatar(im);
+          if (!r || window.innerHeight - r.bottom > 40 || r.bottom <= lowest) continue;
+          var control = im.closest('button, [role="button"]');
+          var label = [control.getAttribute('aria-label'), control.title, im.alt,
+                       control.textContent].join(' ');
+          if (/\bmeta\s*ai\b/i.test(label)) continue;
+          avatar = im;
+          lowest = r.bottom;
+        }
+        return avatar;
+      }
+      async function sendPhoto(im){
+        var source = im.currentSrc || im.src;
+        if (source.startsWith('https://')){
+          sentPhoto = post({photoURL: source});
+          return;
+        }
+        loadingPhoto = true;
+        try {
+          if (source.startsWith('blob:')){
+            var blob = await (await fetch(source)).blob();
+            if (blob.size > 1048576) return;
+            source = await new Promise(function(resolve, reject){
+              var reader = new FileReader();
+              reader.onload = function(){ resolve(reader.result); };
+              reader.onerror = reject;
+              reader.readAsDataURL(blob);
+            });
+          }
+          var data = /^data:image\/(?:jpeg|png|webp|gif);base64,([A-Za-z0-9+/=]+)$/i.exec(source);
+          if (data && data[1].length <= 1398104 && profileImg() === im){
+            sentPhoto = post({photoData: data[1]});
+          }
+        } catch(e){} finally { loadingPhoto = false; }
       }
       function tick(){
-        ticks++;
         if (!sentName){ var p = getPhone(); if (p){ post({name: p}); sentName = true; } }
-        if (!sentPhoto){ var im = profileImg(); if (im && im.src && im.src.indexOf('http') === 0){ post({photoURL: im.src}); sentPhoto = true; } }
+        if (!sentPhoto && !loadingPhoto){ var im = profileImg(); if (im) sendPhoto(im); }
         if (sentName && sentPhoto){ clearInterval(iv); }
       }
       var iv = setInterval(tick, 3000); tick();
     })();
-    """
+    """#
+}
+
+// MARK: - Origem do WhatsApp Web
+
+enum WhatsAppSite {
+    static let url = URL(string: "https://web.whatsapp.com")!
+
+    static func contains(_ url: URL?) -> Bool {
+        guard let url,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.user == nil, components.password == nil else { return false }
+        return hasOrigin(scheme: components.scheme, host: components.host, port: components.port ?? 443)
+    }
+
+    @MainActor static func contains(_ origin: WKSecurityOrigin) -> Bool {
+        hasOrigin(scheme: origin.protocol, host: origin.host, port: origin.port == 0 ? 443 : origin.port)
+    }
+
+    @MainActor static func containsMainFrame(_ frame: WKFrameInfo) -> Bool {
+        frame.isMainFrame && contains(frame.securityOrigin)
+    }
+
+    private static func hasOrigin(scheme: String?, host: String?, port: Int) -> Bool {
+        scheme?.lowercased() == "https" && host?.lowercased() == "web.whatsapp.com" && port == 443
+    }
 }
 
 // MARK: - Ponte JS -> Swift
@@ -372,6 +476,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         MainActor.assumeIsolated {
+            guard WhatsAppSite.containsMainFrame(message.frameInfo),
+                  WhatsAppSite.contains(message.webView?.url) else { return }
             WebPool.shared.handleBridge(name: message.name, body: message.body, accountID: accountID)
         }
     }
@@ -380,6 +486,23 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 // MARK: - Delegate de navegação
 
 final class WebNavigator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        guard action.targetFrame?.isMainFrame == true,
+              !WhatsAppSite.contains(action.request.url) else {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        openClickedLink(action)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        let allowed = !response.isForMainFrame || WhatsAppSite.contains(response.response.url)
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in WebPool.shared.applyVisibility() }
     }
@@ -389,15 +512,26 @@ final class WebNavigator: NSObject, WKNavigationDelegate, WKUIDelegate {
                  initiatedByFrame frame: WKFrameInfo,
                  type: WKMediaCaptureType,
                  decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
-        decisionHandler(.grant)
+        let allowed = !BackgroundNotifications.isWorker
+            && WhatsAppSite.contains(origin) && WhatsAppSite.containsMainFrame(frame)
+            && WhatsAppSite.contains(webView.url)
+        decisionHandler(allowed ? .prompt : .deny)
     }
 
     func webView(_ webView: WKWebView,
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url { NSWorkspace.shared.open(url) }
+        openClickedLink(navigationAction)
         return nil
+    }
+
+    private func openClickedLink(_ action: WKNavigationAction) {
+        guard action.navigationType == .linkActivated,
+              WhatsAppSite.containsMainFrame(action.sourceFrame),
+              let url = action.request.url, let scheme = url.scheme?.lowercased(),
+              ["https", "http", "mailto", "tel"].contains(scheme) else { return }
+        NSWorkspace.shared.open(url)
     }
 }
 
@@ -408,19 +542,24 @@ struct WebContainer: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
-        webView.removeFromSuperview()
-        webView.frame = container.bounds
-        webView.autoresizingMask = [.width, .height]
-        container.addSubview(webView)
+        attachWebView(to: container)
         return container
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        if webView.superview !== nsView {
-            webView.removeFromSuperview()
-            webView.frame = nsView.bounds
-            webView.autoresizingMask = [.width, .height]
-            nsView.addSubview(webView)
-        }
+        attachWebView(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
+        nsView.subviews.forEach { $0.removeFromSuperview() }
+    }
+
+    func attachWebView(to container: NSView) {
+        guard webView.superview !== container else { return }
+        container.subviews.forEach { $0.removeFromSuperview() }
+        webView.removeFromSuperview()
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.width, .height]
+        container.addSubview(webView)
     }
 }

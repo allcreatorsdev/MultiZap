@@ -18,6 +18,7 @@ mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
 
 cp "$BUILD_DIR/$APP_NAME" "$APP_DIR/Contents/MacOS/$APP_NAME"
+cp LICENSE "$APP_DIR/Contents/Resources/LICENSE"
 
 # Ícone do app (se existir).
 if [ -f assets/AppIcon.icns ]; then
@@ -32,15 +33,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key>              <string>$APP_NAME</string>
     <key>CFBundleDisplayName</key>       <string>$APP_NAME</string>
     <key>CFBundleIdentifier</key>        <string>$BUNDLE_ID</string>
-    <key>CFBundleVersion</key>           <string>1.0</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key>           <string>1.0.4</string>
+    <key>CFBundleShortVersionString</key><string>1.0.4</string>
+    <key>CFBundleDevelopmentRegion</key> <string>fr</string>
+    <key>CFBundleLocalizations</key>     <array><string>fr</string></array>
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>CFBundleExecutable</key>        <string>$APP_NAME</string>
     <key>CFBundleIconFile</key>          <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>    <string>14.0</string>
     <key>NSHighResolutionCapable</key>   <true/>
-    <key>NSCameraUsageDescription</key>       <string>Para chamadas de vídeo no WhatsApp.</string>
-    <key>NSMicrophoneUsageDescription</key>   <string>Para chamadas de voz e vídeo no WhatsApp.</string>
+    <key>NSCameraUsageDescription</key>       <string>Pour les appels vidéo sur WhatsApp.</string>
+    <key>NSMicrophoneUsageDescription</key>   <string>Pour les appels audio et vidéo sur WhatsApp.</string>
 </dict>
 </plist>
 PLIST

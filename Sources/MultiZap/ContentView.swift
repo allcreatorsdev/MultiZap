@@ -13,25 +13,16 @@ struct ContentView: View {
         .ignoresSafeArea()
     }
 
-    /// Todas as contas ficam montadas ao mesmo tempo (recebendo mensagens em
-    /// segundo plano). Só a selecionada aparece — as outras ficam invisíveis.
     private var mainArea: some View {
         ZStack {
             if store.accounts.isEmpty {
                 emptyState
-            } else {
-                // Renderiza só as contas montadas (a selecionada + as 'sempre
-                // ativas' + as que estão sendo checadas por polling).
-                ForEach(store.accounts) { account in
-                    if pool.mountedIDs.contains(account.id),
-                       let webView = pool.mountedWebView(account.id) {
-                        WebContainer(webView: webView)
-                            .opacity(account.id == store.selectedID ? 1 : 0)
-                            .allowsHitTesting(account.id == store.selectedID)
-                    }
-                }
-                if let sel = store.selectedID, !pool.mountedIDs.contains(sel) {
-                    ProgressView("Carregando…")
+            } else if let selected = store.selectedID {
+                if pool.mountedIDs.contains(selected), let webView = pool.mountedWebView(selected) {
+                    // Only the active WebKit view can receive native file drops.
+                    WebContainer(webView: webView)
+                } else {
+                    ProgressView(store.sessionsBeingCleared.contains(selected) ? "Effacement de la session…" : "Chargement…")
                 }
             }
         }
@@ -43,14 +34,14 @@ struct ContentView: View {
             Image(systemName: "message.fill")
                 .font(.system(size: 52))
                 .foregroundStyle(Color(hex: "25D366"))
-            Text("Nenhuma conta ainda")
+            Text("Aucun compte pour le moment")
                 .font(.title2.weight(.semibold))
-            Text("Adicione um WhatsApp para começar.")
+            Text("Ajoutez un compte WhatsApp pour commencer.")
                 .foregroundStyle(.secondary)
             Button {
                 store.add()
             } label: {
-                Label("Adicionar WhatsApp", systemImage: "plus")
+                Label("Ajouter un compte WhatsApp", systemImage: "plus")
                     .padding(.horizontal, 8)
             }
             .buttonStyle(.borderedProminent)
@@ -92,7 +83,7 @@ struct Sidebar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Adicionar conta (⇧⌘N)")
+            .help("Ajouter un compte (⇧⌘N)")
             .padding(.bottom, 14)
         }
         .frame(width: 74)
@@ -129,7 +120,7 @@ struct AccountButton: View {
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity)
         }
-        .help(account.name)
+        .help(account.displayName)
         .contextMenu { contextMenu }
         .sheet(isPresented: $isRenaming) { renameSheet }
     }
@@ -184,23 +175,23 @@ struct AccountButton: View {
 
     @ViewBuilder
     private var contextMenu: some View {
-        Button("Renomear…") { startRename() }
+        Button("Renommer…") { startRename() }
 
         if account.hasPhoto {
             if account.usePhoto {
-                Button("Usar cor em vez da foto") { store.setUsePhoto(account.id, false) }
+                Button("Afficher une couleur à la place de la photo") { store.setUsePhoto(account.id, false) }
             } else {
-                Button("Usar foto do perfil") { store.setUsePhoto(account.id, true) }
+                Button("Afficher la photo de profil") { store.setUsePhoto(account.id, true) }
             }
         }
 
-        Menu("Cor") {
+        Menu("Couleur") {
             ForEach(Palette.colors, id: \.self) { hex in
                 Button {
                     store.setColor(account, hex: hex)
                 } label: {
                     Label {
-                        Text(hex == account.colorHex ? "● Atual" : hex)
+                        Text(hex == account.colorHex ? "● Actuelle" : hex)
                     } icon: {
                         Image(systemName: "circle.fill")
                     }
@@ -208,7 +199,7 @@ struct AccountButton: View {
             }
         }
 
-        Menu("Modo") {
+        Menu("Mode") {
             ForEach(AccountMode.allCases) { m in
                 Button {
                     store.setMode(account.id, m)
@@ -222,30 +213,32 @@ struct AccountButton: View {
             }
         }
 
-        Button("Recarregar") { pool.reload(account.id) }
+        Button("Recharger") { pool.reload(account.id) }
 
         Divider()
 
-        Button("Sair desta conta…", role: .destructive) {
-            pool.clearSession(account.id)
+        Button("Se déconnecter de ce compte", role: .destructive) {
+            Task { await store.clearSession(account) }
         }
-        Button("Remover conta", role: .destructive) {
-            store.remove(account)
+        .disabled(store.sessionsBeingCleared.contains(account.id))
+        Button("Retirer le compte de MultiZap", role: .destructive) {
+            Task { await store.clearSession(account, removing: true) }
         }
+        .disabled(store.sessionsBeingCleared.contains(account.id))
     }
 
     private var renameSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Renomear conta")
+            Text("Renommer le compte")
                 .font(.headline)
-            TextField("Nome", text: $draftName)
+            TextField("Nom", text: $draftName)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
                 .onSubmit(commitRename)
             HStack {
                 Spacer()
-                Button("Cancelar") { isRenaming = false }
-                Button("Salvar") { commitRename() }
+                Button("Annuler") { isRenaming = false }
+                Button("Enregistrer") { commitRename() }
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -253,7 +246,7 @@ struct AccountButton: View {
     }
 
     private func startRename() {
-        draftName = account.name
+        draftName = account.displayName
         isRenaming = true
     }
 

@@ -33,17 +33,17 @@ enum AccountMode: String, Codable, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .alive:   return "Sempre ativa"
-        case .polling: return "Economia"
-        case .manual:  return "Manual"
+        case .alive:   return "Toujours actif"
+        case .polling: return "Économie"
+        case .manual:  return "Manuel"
         }
     }
 
     var detail: String {
         switch self {
-        case .alive:   return "Conectada o tempo todo. Notificação na hora, usa mais RAM."
-        case .polling: return "Dorme e acorda de tempos em tempos pra checar. RAM baixa, notificação atrasada."
-        case .manual:  return "Fica desligada até você abrir. RAM zero, sem notificação em segundo plano."
+        case .alive:   return "Connexion permanente et notifications immédiates. Utilise plus de mémoire."
+        case .polling: return "Vérifie les messages à intervalles réguliers. Utilise moins de mémoire. Les notifications peuvent arriver plus tard."
+        case .manual:  return "Connexion à l’ouverture du compte. Aucune notification en arrière-plan."
         }
     }
 }
@@ -51,14 +51,22 @@ enum AccountMode: String, Codable, CaseIterable, Identifiable {
 // MARK: - Caminhos em disco (fotos de perfil)
 
 enum AppPaths {
+    static var supportDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MultiZap", isDirectory: true)
+    }
+
     static var photosDir: URL {
-        let base = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MultiZap/photos", isDirectory: true)
+        let base = supportDir.appendingPathComponent("photos", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base
     }
     static func photo(_ id: UUID) -> URL {
+        photosDir.appendingPathComponent("\(id.uuidString)-profile.jpg")
+    }
+
+    // Older versions could cache the Meta AI icon under this name.
+    static func legacyPhoto(_ id: UUID) -> URL {
         photosDir.appendingPathComponent("\(id.uuidString).jpg")
     }
 }
@@ -101,8 +109,18 @@ struct Account: Identifiable, Codable, Hashable {
         mode = try c.decodeIfPresent(AccountMode.self, forKey: .mode) ?? .polling
     }
 
+    var displayName: String {
+        let legacyPrefix = "Conta "
+        guard !isNameCustom, name.hasPrefix(legacyPrefix),
+              let index = Int(name.dropFirst(legacyPrefix.count)),
+              index > 0, name == "\(legacyPrefix)\(index)" else {
+            return name
+        }
+        return "Compte \(index)"
+    }
+
     var initials: String {
-        let words = name.split(separator: " ").prefix(2)
+        let words = displayName.split(separator: " ").prefix(2)
         let chars = words.compactMap { $0.first }.map(String.init)
         let joined = chars.joined().uppercased()
         return joined.isEmpty ? "?" : String(joined.prefix(2))
@@ -124,6 +142,7 @@ final class AccountStore: ObservableObject {
     }
     @Published var pollMinutes: Int { didSet { UserDefaults.standard.set(pollMinutes, forKey: pollKey) } }
     @Published var photoRefresh = 0
+    @Published private(set) var sessionsBeingCleared: Set<UUID> = []
 
     private let accountsKey = "multizap.accounts.v2"
     private let selectionKey = "multizap.selection"
@@ -137,8 +156,8 @@ final class AccountStore: ObservableObject {
             accounts = decoded
         } else {
             accounts = [
-                Account(id: UUID(), name: "Conta 1", colorHex: Palette.color(at: 0), mode: .polling),
-                Account(id: UUID(), name: "Conta 2", colorHex: Palette.color(at: 1), mode: .polling),
+                Account(id: UUID(), name: "Compte 1", colorHex: Palette.color(at: 0), mode: .polling),
+                Account(id: UUID(), name: "Compte 2", colorHex: Palette.color(at: 1), mode: .polling),
             ]
         }
 
@@ -164,7 +183,7 @@ final class AccountStore: ObservableObject {
     func add() {
         let account = Account(
             id: UUID(),
-            name: "Conta \(accounts.count + 1)",
+            name: "Compte \(accounts.count + 1)",
             colorHex: Palette.color(at: accounts.count),
             mode: .polling
         )
@@ -172,10 +191,22 @@ final class AccountStore: ObservableObject {
         selectedID = account.id
     }
 
-    func remove(_ account: Account) {
-        WebPool.shared.dispose(account.id)
-        accounts.removeAll { $0.id == account.id }
-        if selectedID == account.id { selectedID = accounts.first?.id }
+    func clearSession(_ account: Account, removing: Bool = false) async {
+        let id = account.id
+        guard accounts.contains(where: { $0.id == id }),
+              sessionsBeingCleared.insert(id).inserted else { return }
+        defer {
+            sessionsBeingCleared.remove(id)
+            WebPool.shared.reconcile()
+        }
+
+        await WebPool.shared.clearSession(id)
+        if removing {
+            try? FileManager.default.removeItem(at: AppPaths.photo(id))
+            try? FileManager.default.removeItem(at: AppPaths.legacyPhoto(id))
+            accounts.removeAll { $0.id == id }
+            if selectedID == id { selectedID = accounts.first?.id }
+        }
     }
 
     func rename(_ account: Account, to newName: String) {

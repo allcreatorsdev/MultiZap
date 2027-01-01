@@ -8,6 +8,7 @@ let package = Package(
         .executableTarget(
             name: "MultiZap",
             path: "Sources/MultiZap"
-        )
+        ),
+        .testTarget(name: "MultiZapTests", dependencies: ["MultiZap"])
     ]
 )
